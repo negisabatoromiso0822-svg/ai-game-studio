@@ -39,6 +39,7 @@ class Studio:
         project_dir: Path,
         theme: str = "",
         project_type: str = "html5",
+        import_mode: bool = False,
     ):
         self.cfg, self.llm, self.ui = cfg, llm, ui
         self.ws = Workspace(project_dir)
@@ -47,7 +48,7 @@ class Studio:
         if self.state_path.exists():
             self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
         else:
-            initial_phase = "import" if project_type == "unity" else "concept"
+            initial_phase = "import" if (import_mode or project_type == "unity") else "concept"
             self.state = {
                 "phase": initial_phase, "project_type": project_type,
                 "theme": theme, "roster": dict(cfg["roles"]), "scores": {},
@@ -168,13 +169,14 @@ class Studio:
                 "/studio resume で途中から再開できます。"
             )
 
-    # ================================================================ import (Unity)
+    # ================================================================ import (existing project)
     async def phase_import(self):
-        goal = self.state.get("theme") or "コードベースを確認し、品質向上・テスト追加・改善タスクを提案"
+        goal = self.state.get("theme") or "既存コードベースを確認し、途中からの機能追加・品質向上・テスト追加を提案"
         overview = build_project_overview(self.ws.root)
         branch = self.ws.current_branch() or "(unknown)"
+        kind_label = "Unity (C#)" if self.is_unity else "HTML5 / 汎用"
         await self.system(
-            f"🎮 Unity プロジェクトを取り込みました！\n"
+            f"🎮 既存プロジェクトを取り込みました！（種別: {kind_label}）\n"
             f"・作業ディレクトリ: `{self.ws.root}`\n"
             f"・作業ブランチ: `{branch}`\n"
             f"・要望/ゴール: {goal}\n"

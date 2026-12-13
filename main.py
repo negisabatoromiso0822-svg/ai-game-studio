@@ -26,7 +26,7 @@ def load_config(path: str) -> dict:
 
 
 async def run_local(cfg: dict, args):
-    from studio.context_selector import is_unity_project
+    from studio.context_selector import detect_project_type
     from studio.llm import LLMClient
     from studio.pipeline import Studio
     from studio.ui import ConsoleUI
@@ -39,25 +39,23 @@ async def run_local(cfg: dict, args):
         cfg["allow_mock"] = True
     base = Path(cfg.get("paths", {}).get("projects_dir", "projects")).resolve()
     project_type = "html5"
-    if args.import_unity:
-        src = Path(args.import_unity).expanduser().resolve()
-        if not is_unity_project(src):
-            sys.exit(f"Unity プロジェクトが見つかりません: {src}")
-        project_type = "unity"
-        ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        branch = f"{cfg.get('unity', {}).get('branch_prefix', 'ai-studio')}/{ts}"
-        if args.no_worktree:
-            ws = Workspace(src)
-            if not ws.is_clean():
-                sys.exit("未コミットの変更があるため停止しました（worktree モードを使用してください）")
-            ws.ensure_work_branch(branch)
-            d = src
-        else:
-            d = base / f"unity-{src.name}-{ts}"
-            Workspace.create_worktree(src, d, branch)
+    import_mode = False
+    import_src = args.import_project or args.import_unity
+    if import_src:
+        prefix = cfg.get("unity", {}).get("branch_prefix", "ai-studio")
+        ws, note = Workspace.prepare_import(
+            import_src, base, branch_prefix=prefix, use_worktree=not args.no_worktree,
+        )
+        print(f"[import] {note}")
+        d = ws.root
+        project_type = detect_project_type(d)
+        import_mode = True
     else:
         d = base / (args.resume or dt.datetime.now().strftime("proj-%Y%m%d-%H%M%S"))
-    studio = Studio(cfg, LLMClient(cfg), ConsoleUI(interactive=args.interactive), d, args.theme, project_type=project_type)
+    studio = Studio(
+        cfg, LLMClient(cfg), ConsoleUI(interactive=args.interactive), d, args.theme,
+        project_type=project_type, import_mode=import_mode,
+    )
     await studio.run()
     return studio
 
@@ -71,7 +69,8 @@ def main():
     ap.add_argument("--mock", action="store_true", help="モックAIでドライラン")
     ap.add_argument("-i", "--interactive", action="store_true", help="承認を対話で行う")
     ap.add_argument("--resume", default="", help="再開するプロジェクトフォルダ名")
-    ap.add_argument("--import-unity", default="", help="既存の Unity 6.6 プロジェクトパスを取り込む")
+    ap.add_argument("--import", dest="import_project", default="", help="既存プロジェクト（ローカルパス/GitHub URL）を取り込む")
+    ap.add_argument("--import-unity", default="", help="既存の Unity 6.6 プロジェクトパスを取り込む（--import のエイリアス）")
     ap.add_argument("--no-worktree", action="store_true", help="worktree を使わず対象リポジトリ上で専用ブランチ作成")
     args = ap.parse_args()
 

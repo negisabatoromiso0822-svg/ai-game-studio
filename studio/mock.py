@@ -99,6 +99,18 @@ def respond(system: str, prompt: str) -> str:
             ]}],
         })
     if kind in ("code", "fix"):
+        if "AiStudioSmokeTest.cs" in prompt or "Unity (C#)" in system:
+            cs = (
+                "using NUnit.Framework;\n\n"
+                "public class AiStudioSmokeTest\n{\n"
+                "    [Test]\n"
+                "    public void BasicAssertionPasses()\n"
+                "    {\n"
+                "        Assert.IsTrue(true);\n"
+                "    }\n"
+                "}\n"
+            )
+            return f"<<<FILE Assets/Tests/EditMode/AiStudioSmokeTest.cs>>>\n{cs}<<<END>>>\nSUMMARY: EditMode スモークテスト雛形を追加"
         broken = kind == "code" and "スコア表示" in prompt  # exercise the fix loop once
         score = "ctx.fillStyle = '#fff'; ctx.font = '24px sans-serif'; ctx.fillText('Score: ' + score, 16, 32);"
         if "スコア表示" not in prompt:

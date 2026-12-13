@@ -5,6 +5,7 @@
 providers:
   gemini:      { type: gemini,      api_key_env: GEMINI_API_KEY }
   antigravity: { type: antigravity, api_key_env: GEMINI_API_KEY }
+  codex:       { type: codex,       sandbox: read-only, timeout_sec: 600 }
   openai:      { type: openai,      api_key_env: OPENAI_API_KEY, base_url: https://api.openai.com/v1 }
   anthropic:   { type: anthropic,   api_key_env: ANTHROPIC_API_KEY }
   # OpenAI互換APIなら何でも追加可能（OpenRouter, DeepSeek, xAI, ローカルOllama など）
@@ -14,10 +15,10 @@ providers:
 
 # --- チームメンバー（モデル）。名前は自由。モデルIDは最新のものに更新してください ---
 models:
-  gemini:      { provider: gemini,      model: gemini-2.5-pro }
-  antigravity: { provider: antigravity, model: gemini-2.5-pro }
-  gpt:         { provider: openai,      model: gpt-5 }
-  claude:      { provider: anthropic,   model: claude-sonnet-4-5, max_tokens: 32000 }
+  gemini:      { provider: gemini,      model: gemini-4-hydrogen }
+  antigravity: { provider: antigravity, model: gemini-4-hydrogen }
+  gpt:         { provider: codex,       model: gpt-5.4 }
+  claude:      { provider: anthropic,   model: claude-sonnet-5-5, max_tokens: 32000 }
   # grok:  { provider: openrouter, model: x-ai/grok-4 }
   mock:   { provider: mock, model: mock }
 

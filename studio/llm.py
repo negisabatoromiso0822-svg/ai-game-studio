@@ -1,6 +1,6 @@
-"""Multi-provider LLM client (Gemini / OpenAI / Anthropic / OpenAI-compatible / mock).
+"""Multi-provider LLM client (Gemini / OpenAI / Anthropic / Antigravity / Codex CLI / mock).
 
-Uses the plain REST APIs via httpx so that no vendor SDK version pinning is needed.
+Uses plain REST APIs via httpx for HTTP providers and local SDK/CLI for Antigravity & Codex.
 """
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ import asyncio
 import base64
 import logging
 import os
+from pathlib import Path
+import shutil
+import tempfile
 
 import httpx
 
@@ -77,6 +80,7 @@ class LLMClient:
             "openai": self._openai,
             "anthropic": self._anthropic,
             "antigravity": self._antigravity,
+            "codex": self._codex,
             "mock": self._mock,
         }.get(p["type"])
         if fn is None:
@@ -174,6 +178,93 @@ class LLMClient:
             async for tok in resp:
                 chunks.append(tok)
             return "".join(chunks)
+
+    @staticmethod
+    def _resolve_codex_bin(p: dict) -> str:
+        configured = p.get("command")
+        if configured:
+            found = shutil.which(configured) or (configured if Path(configured).is_file() else None)
+            if found:
+                return found
+            raise ConfigError(f"指定された Codex CLI が見つかりません: {configured}")
+        found = shutil.which("codex")
+        if found:
+            return found
+        local_app_data = os.getenv("LOCALAPPDATA")
+        if local_app_data:
+            link = Path(local_app_data) / "Microsoft" / "WinGet" / "Links" / "codex.exe"
+            if link.is_file():
+                return str(link)
+            pkg_root = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
+            if pkg_root.is_dir():
+                for candidate in sorted(pkg_root.glob("OpenAI.Codex_*/codex-*.exe")):
+                    if "windows-msvc" in candidate.name.lower() or candidate.name.lower() == "codex.exe":
+                        return str(candidate)
+        raise ConfigError("Codex CLI が見つかりません。`winget install OpenAI.Codex` で導入してください。")
+
+    async def _codex(self, m, p, system, prompt, max_tokens):
+        exe = self._resolve_codex_bin(p)
+        combined = (
+            f"[System Instructions]\n{system.strip()}\n\n[User Prompt]\n{prompt}"
+            if system and system.strip()
+            else prompt
+        )
+        timeout_sec = int(p.get("timeout_sec", 600))
+        sandbox = p.get("sandbox", "read-only")
+        env = os.environ.copy()
+        if not p.get("use_api_key", False):
+            env.pop("OPENAI_API_KEY", None)
+
+        with tempfile.TemporaryDirectory(prefix="codex_out_") as tmpdir:
+            out_path = Path(tmpdir) / "last_message.txt"
+            cmd = [
+                exe,
+                "exec",
+                "--sandbox",
+                sandbox,
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--color",
+                "never",
+                "--output-last-message",
+                str(out_path),
+            ]
+            if m.get("model"):
+                cmd.extend(["--model", str(m["model"])])
+            for extra_arg in p.get("extra_args", []):
+                cmd.append(str(extra_arg))
+            cmd.append("-")
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(combined.encode("utf-8")),
+                    timeout=timeout_sec,
+                )
+            except asyncio.TimeoutError as e:
+                proc.kill()
+                await proc.communicate()
+                raise LLMError(f"Codex CLI タイムアウト ({timeout_sec}s)") from e
+
+            err_text = stderr.decode("utf-8", errors="replace").strip()
+            out_text = stdout.decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0:
+                lower = f"{err_text}\n{out_text}".lower()
+                if any(tok in lower for tok in ("login", "logged in", "unauthorized", "authentication", "sign in")):
+                    raise ConfigError(f"Codex CLI が未ログインです。`codex login` を実行してください: {err_text[:400]}")
+                raise LLMError(f"Codex CLI exit {proc.returncode}: {(err_text or out_text)[:500]}")
+
+            if out_path.is_file():
+                text = out_path.read_text(encoding="utf-8").strip()
+                if text:
+                    return text
+            return out_text
 
     async def _mock(self, m, p, system, prompt, max_tokens):
         from .mock import respond

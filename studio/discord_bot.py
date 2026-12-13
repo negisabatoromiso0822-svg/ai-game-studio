@@ -16,7 +16,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from .context_selector import is_unity_project
+from .context_selector import detect_project_type
 from .llm import LLMClient
 from .pipeline import Studio
 from .prompts import EMOJI
@@ -130,6 +130,8 @@ def build_bot(cfg: dict) -> commands.Bot:
         project_dir: Path,
         theme: str = "",
         project_type: str = "html5",
+        import_mode: bool = False,
+        note: str = "",
     ):
         channel = interaction.channel
         if isinstance(channel, discord.Thread):
@@ -137,11 +139,12 @@ def build_bot(cfg: dict) -> commands.Bot:
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message("テキストチャンネルで実行してください", ephemeral=True)
             return
-        await interaction.response.send_message(f"🎮 {title} を開始します。スレッドで進行します。")
+        extra = f"\n{note}" if note else ""
+        await interaction.response.send_message(f"🎮 {title} を開始します。スレッドで進行します。{extra}")
         msg = await interaction.original_response()
         thread = await msg.create_thread(name=title[:90], auto_archive_duration=10080)
         ui = DiscordUI(thread, interaction.user.id, int(cfg.get("approval", {}).get("timeout_sec", 0)))
-        studio = Studio(cfg, LLMClient(cfg), ui, project_dir, theme, project_type=project_type)
+        studio = Studio(cfg, LLMClient(cfg), ui, project_dir, theme, project_type=project_type, import_mode=import_mode)
         proj = Project(studio, ui)
         proj.task = asyncio.create_task(studio.run())
         projects[thread.id] = proj
@@ -152,47 +155,37 @@ def build_bot(cfg: dict) -> commands.Bot:
         name = dt.datetime.now().strftime("proj-%Y%m%d-%H%M%S")
         await launch(interaction, f"🎮 {theme or 'おまかせ新作'}", projects_dir / name, theme)
 
-    @group.command(name="import", description="既存の Unity 6.6 リポジトリを取り込んで開発を開始")
+    @group.command(name="import", description="既存プロジェクト（Unity/HTML5/GitHub URL）を取り込んで途中から開発")
     @app_commands.describe(
-        repo_path="ローカルの Unity プロジェクトパス（例: C:\\Users\\...\\RoyalJewelAcademy）",
-        goal="今回のスプリントでやりたいこと・改善要望",
-        use_worktree="AI専用の git worktree を自動作成して本体と分離するか（推奨: True）",
+        source="ローカルパス または GitHub URL（例: C:\\Users\\...\\MyGame / https://github.com/...）",
+        goal="途中からやりたいこと・機能追加や修正の要望",
+        use_worktree="ローカルGitリポジトリ時にAI専用 worktree を作成して本体と分離するか（推奨: True）",
     )
-    async def import_unity(
+    async def import_project(
         interaction: discord.Interaction,
-        repo_path: str,
+        source: str,
         goal: str = "",
         use_worktree: bool = True,
     ):
-        src = Path(repo_path).expanduser().resolve()
-        if not is_unity_project(src):
-            await interaction.response.send_message(
-                f"Unity プロジェクトが見つかりません（Assets/ と ProjectSettings/ が必要）: `{src}`",
-                ephemeral=True,
-            )
-            return
-        ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         prefix = cfg.get("unity", {}).get("branch_prefix", "ai-studio")
-        branch = f"{prefix}/{ts}"
         try:
-            if use_worktree:
-                wt_dir = projects_dir / f"unity-{src.name}-{ts}"
-                Workspace.create_worktree(src, wt_dir, branch)
-                target_dir = wt_dir
-            else:
-                ws = Workspace(src)
-                if not ws.is_clean():
-                    await interaction.response.send_message(
-                        "対象リポジトリに未コミットの変更があるため停止しました。`use_worktree: True` を推奨します。",
-                        ephemeral=True,
-                    )
-                    return
-                ws.ensure_work_branch(branch)
-                target_dir = src
+            ws, note = await asyncio.to_thread(
+                Workspace.prepare_import, source, projects_dir, prefix, use_worktree,
+            )
         except Exception as e:  # noqa: BLE001
             await interaction.response.send_message(f"取り込み準備に失敗しました: {e}", ephemeral=True)
             return
-        await launch(interaction, f"🎮 Unity: {src.name} ({goal[:30] or '改善'})", target_dir, goal, project_type="unity")
+        ptype = detect_project_type(ws.root)
+        label = "Unity" if ptype == "unity" else "Import"
+        await launch(
+            interaction,
+            f"🎮 {label}: {ws.root.name} ({goal[:25] or '続きから'})",
+            ws.root,
+            goal,
+            project_type=ptype,
+            import_mode=True,
+            note=note,
+        )
 
     @group.command(name="resume", description="中断したプロジェクトを再開")
     @app_commands.describe(project="projects/ 以下のフォルダ名")

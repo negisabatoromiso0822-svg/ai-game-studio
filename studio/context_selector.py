@@ -8,6 +8,7 @@ to LLMs. This module builds:
 from __future__ import annotations
 
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +41,39 @@ def is_unity_project(root: Path) -> bool:
     return (root / "Assets").is_dir() and (root / "ProjectSettings").is_dir()
 
 
+def detect_project_type(root: Path) -> str:
+    """Detect whether an imported project is 'unity' or 'html5'."""
+    if is_unity_project(root):
+        return "unity"
+    return "html5"
+
+
+def _recent_git_log(root: Path, count: int = 12) -> str:
+    try:
+        r = subprocess.run(
+            ["git", "log", f"-n{count}", "--oneline"],
+            cwd=root, capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _read_doc_excerpts(root: Path, max_each: int = 2000) -> str:
+    sections: list[str] = []
+    for name in ("README.md", "GDD.md"):
+        p = root / name
+        if p.is_file():
+            body = p.read_text(encoding="utf-8", errors="replace").strip()
+            if body:
+                if len(body) > max_each:
+                    body = body[:max_each] + f"\n...(省略 {len(body) - max_each} 文字)"
+                sections.append(f"### {name}\n{body}")
+    return "\n\n".join(sections)
+
+
 def scan_unity_sources(root: Path) -> list[SourceEntry]:
     """Scan Assets/ for C# and Unity code files, skipping third-party / generated folders."""
     assets_dir = root / "Assets"
@@ -59,12 +93,16 @@ def scan_unity_sources(root: Path) -> list[SourceEntry]:
 
 
 def build_project_overview(root: Path, max_files: int = 120) -> str:
-    """Build a concise overview of a Unity project for Planner / Director / Import."""
+    """Build a concise overview of an existing project (Unity or HTML5/generic) for continuation."""
+    if not is_unity_project(root):
+        return build_generic_overview(root, max_files=max_files)
+
     ver = read_project_unity_version(root) or "不明"
     entries = scan_unity_sources(root)
     cs_entries = [e for e in entries if e.rel_path.endswith(".cs")]
 
     lines = [
+        "プロジェクト種別: Unity (C#)",
         f"Unity Version: {ver}",
         f"プロジェクトルート: {root.name}",
         f"対象スクリプト数: {len(cs_entries)} (.cs) / 合計 {len(entries)} ファイル",
@@ -83,6 +121,47 @@ def build_project_overview(root: Path, max_files: int = 120) -> str:
         if scenes:
             lines.append("\n## シーン一覧")
             lines.extend(f"- {s}" for s in scenes[:30])
+
+    git_log = _recent_git_log(root)
+    if git_log:
+        lines.append("\n## 直近のコミット履歴\n" + git_log)
+
+    docs = _read_doc_excerpts(root)
+    if docs:
+        lines.append("\n## 既存ドキュメント抜粋\n" + docs)
+
+    return "\n".join(lines)
+
+
+def build_generic_overview(root: Path, max_files: int = 120) -> str:
+    """Build a concise overview of an existing HTML5/generic project."""
+    files: list[str] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root)
+        if any(part in SKIP_DIRS for part in rel.parts):
+            continue
+        files.append(rel.as_posix())
+
+    lines = [
+        "プロジェクト種別: HTML5 / 汎用",
+        f"プロジェクトルート: {root.name}",
+        f"ファイル数: {len(files)}",
+        "",
+        "## ファイル一覧",
+    ]
+    lines.extend(f"- {f}" for f in files[:max_files])
+    if len(files) > max_files:
+        lines.append(f"...(他 {len(files) - max_files} ファイル)")
+
+    git_log = _recent_git_log(root)
+    if git_log:
+        lines.append("\n## 直近のコミット履歴\n" + git_log)
+
+    docs = _read_doc_excerpts(root)
+    if docs:
+        lines.append("\n## 既存ドキュメント抜粋\n" + docs)
 
     return "\n".join(lines)
 

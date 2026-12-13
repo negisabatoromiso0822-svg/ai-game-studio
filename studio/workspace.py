@@ -1,12 +1,14 @@
 """Game project directory + git operations."""
 from __future__ import annotations
 
+import datetime as dt
 import logging
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
-from .util import clip, safe_rel
+from .util import clip, safe_rel, slugify
 
 log = logging.getLogger("studio.ws")
 
@@ -137,6 +139,70 @@ class Workspace:
         if r.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {r.stderr.strip()}")
         return cls(worktree_dir)
+
+    @classmethod
+    def prepare_import(
+        cls,
+        source: str,
+        projects_dir: Path,
+        branch_prefix: str = "ai-studio",
+        use_worktree: bool = True,
+    ) -> tuple["Workspace", str]:
+        """Import an existing project from a GitHub/Git URL, local Git repo, or plain folder.
+
+        Returns (Workspace, description_of_how_it_was_imported).
+        """
+        projects_dir = Path(projects_dir).resolve()
+        projects_dir.mkdir(parents=True, exist_ok=True)
+        ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        branch = f"{branch_prefix}/{ts}"
+        src_str = source.strip()
+
+        # 1. Remote Git URL (https://... or git@...)
+        if re.match(r"^(https?://|git@|ssh://)", src_str):
+            repo_name = slugify(src_str.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"), "repo")
+            target = projects_dir / f"import-{repo_name}-{ts}"
+            r = subprocess.run(
+                ["git", "clone", src_str, str(target)],
+                capture_output=True, text=True,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(f"git clone failed: {r.stderr.strip()[:400]}")
+            ws = cls(target)
+            ws.ensure_work_branch(branch)
+            return ws, f"リモートリポジトリを clone し、専用ブランチ `{branch}` を作成しました"
+
+        # 2. Local directory
+        src = Path(src_str).expanduser().resolve()
+        if not src.is_dir():
+            raise FileNotFoundError(f"取り込み元フォルダが見つかりません: {src}")
+
+        is_git = (src / ".git").exists()
+        name = slugify(src.name, "project")
+
+        if is_git:
+            if use_worktree:
+                wt_dir = projects_dir / f"import-{name}-{ts}"
+                ws = cls.create_worktree(src, wt_dir, branch)
+                return ws, f"git worktree（`{wt_dir.name}` / ブランチ `{branch}`）を作成しました（元フォルダは保護）"
+            ws = cls(src)
+            if not ws.is_clean():
+                raise RuntimeError("対象リポジトリに未コミットの変更があるため停止しました（use_worktree=True を推奨）")
+            ws.ensure_work_branch(branch)
+            return ws, f"既存リポジトリ上に専用ブランチ `{branch}` を作成しました"
+
+        # 3. Local non-git folder -> safe copy + git init
+        copy_dir = projects_dir / f"import-{name}-{ts}"
+        ignore = shutil.ignore_patterns(
+            ".git", ".studio", ".venv", "node_modules", "__pycache__",
+            "Library", "Temp", "Obj", "Build", "Builds", "Logs", "UserSettings",
+        )
+        shutil.copytree(src, copy_dir, ignore=ignore)
+        ws = cls(copy_dir)
+        ws.init_git()
+        ws.commit("chore: import existing project", "AI Game Studio")
+        ws.ensure_work_branch(branch)
+        return ws, f"非Gitフォルダを安全にコピー（`{copy_dir.name}`）し、専用ブランチ `{branch}` を作成しました"
 
     def create_draft_pr(self, title: str, body: str, base: str | None = None) -> str:
         """Push current branch and create a GitHub Draft PR if gh CLI & remote are configured."""
