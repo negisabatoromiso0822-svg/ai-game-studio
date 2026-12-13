@@ -76,6 +76,7 @@ class LLMClient:
             "gemini": self._gemini,
             "openai": self._openai,
             "anthropic": self._anthropic,
+            "antigravity": self._antigravity,
             "mock": self._mock,
         }.get(p["type"])
         if fn is None:
@@ -151,6 +152,28 @@ class LLMClient:
         )
         r.raise_for_status()
         return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+
+    async def _antigravity(self, m, p, system, prompt, max_tokens):
+        try:
+            from google.antigravity import Agent, LocalAgentConfig
+        except ImportError as e:
+            raise ConfigError("google-antigravity が未導入です: pip install google-antigravity") from e
+        api_key = self._key(p, required=True)
+        kwargs: dict = {
+            "system_instructions": system,
+            "api_key": api_key,
+        }
+        if m.get("model"):
+            kwargs["model"] = m["model"]
+        if m.get("workspaces"):
+            kwargs["workspaces"] = m["workspaces"]
+        cfg = LocalAgentConfig(**kwargs)
+        async with Agent(cfg) as agent:
+            resp = await agent.chat(prompt)
+            chunks: list[str] = []
+            async for tok in resp:
+                chunks.append(tok)
+            return "".join(chunks)
 
     async def _mock(self, m, p, system, prompt, max_tokens):
         from .mock import respond
