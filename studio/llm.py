@@ -1,0 +1,192 @@
+"""Multi-provider LLM client (Gemini / OpenAI / Anthropic / OpenAI-compatible / mock).
+
+Uses the plain REST APIs via httpx so that no vendor SDK version pinning is needed.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import os
+
+import httpx
+
+log = logging.getLogger("studio.llm")
+
+RETRY_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
+
+
+class LLMError(RuntimeError):
+    """Transient / response error (retried)."""
+
+
+class ConfigError(RuntimeError):
+    """Configuration problem (not retried)."""
+
+
+class BudgetExceeded(RuntimeError):
+    """The per-project LLM call budget was used up."""
+
+
+class LLMClient:
+    def __init__(self, cfg: dict):
+        self.providers: dict = cfg.get("providers", {})
+        self.models: dict = cfg.get("models", {})
+        self.max_calls = int(cfg.get("limits", {}).get("max_llm_calls", 300))
+        self.calls = 0
+        self.usage: dict[str, int] = {}
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(900, connect=30))
+
+    # ------------------------------------------------------------------ helpers
+    def describe(self, alias: str) -> str:
+        m = self.models.get(alias, {})
+        return f"{alias} ({m.get('model', '?')})"
+
+    def _resolve(self, alias: str) -> tuple[dict, dict]:
+        if alias not in self.models:
+            raise ConfigError(f"未定義のモデル alias です: {alias}")
+        m = self.models[alias]
+        p = dict(self.providers.get(m["provider"], {}))
+        p.setdefault("type", m["provider"])
+        return m, p
+
+    def provider_conf(self, name: str) -> dict:
+        p = dict(self.providers.get(name, {}))
+        p.setdefault("type", name)
+        return p
+
+    @staticmethod
+    def _key(p: dict, required: bool = True) -> str | None:
+        env = p.get("api_key_env")
+        if not env:
+            return None
+        k = os.getenv(env)
+        if not k and required:
+            raise ConfigError(f"環境変数 {env} が設定されていません")
+        return k
+
+    # ------------------------------------------------------------------ text
+    async def complete(self, alias: str, system: str, prompt: str, max_tokens: int = 16000) -> str:
+        if self.calls >= self.max_calls:
+            raise BudgetExceeded(f"LLM呼び出し上限 ({self.max_calls}) に達しました")
+        self.calls += 1
+        self.usage[alias] = self.usage.get(alias, 0) + 1
+        m, p = self._resolve(alias)
+        fn = {
+            "gemini": self._gemini,
+            "openai": self._openai,
+            "anthropic": self._anthropic,
+            "mock": self._mock,
+        }.get(p["type"])
+        if fn is None:
+            raise ConfigError(f"未知の provider type: {p['type']}")
+
+        last: Exception | None = None
+        for attempt in range(5):
+            try:
+                text = await fn(m, p, system, prompt, max_tokens)
+                if not text or not text.strip():
+                    raise LLMError("空の応答")
+                return text
+            except httpx.HTTPStatusError as e:
+                code = e.response.status_code
+                if code not in RETRY_STATUS:
+                    raise ConfigError(f"{alias}: HTTP {code} {e.response.text[:600]}") from e
+                last = e
+            except (httpx.TransportError, LLMError) as e:
+                last = e
+            wait = min(90, 4 * 2 ** attempt)
+            log.warning("%s attempt %d failed (%s); retry in %ss", alias, attempt + 1, last, wait)
+            await asyncio.sleep(wait)
+        raise LLMError(f"{alias}: リトライ上限 ({last})")
+
+    async def _gemini(self, m, p, system, prompt, max_tokens):
+        base = p.get("base_url", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        body = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"maxOutputTokens": max_tokens, **m.get("extra", {})},
+        }
+        r = await self.http.post(
+            f"{base}/models/{m['model']}:generateContent",
+            headers={"x-goog-api-key": self._key(p)},
+            json=body,
+        )
+        r.raise_for_status()
+        data = r.json()
+        cands = data.get("candidates") or []
+        if not cands:
+            raise LLMError(f"Gemini: 候補なし {str(data)[:300]}")
+        parts = cands[0].get("content", {}).get("parts", [])
+        return "".join(x.get("text", "") for x in parts if not x.get("thought"))
+
+    async def _openai(self, m, p, system, prompt, max_tokens):
+        base = p.get("base_url", "https://api.openai.com/v1").rstrip("/")
+        headers = {}
+        k = self._key(p, required=bool(p.get("api_key_env")))
+        if k:
+            headers["Authorization"] = f"Bearer {k}"
+        body = {
+            "model": m["model"],
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            **m.get("extra", {}),
+        }
+        r = await self.http.post(f"{base}/chat/completions", headers=headers, json=body)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"].get("content") or ""
+
+    async def _anthropic(self, m, p, system, prompt, max_tokens):
+        base = p.get("base_url", "https://api.anthropic.com/").rstrip("/")
+        body = {
+            "model": m["model"],
+            "max_tokens": min(max_tokens, int(m.get("max_tokens", 32000))),
+            "system": system,
+            "messages": [{"role": "user", "content": prompt}],
+            **m.get("extra", {}),
+        }
+        r = await self.http.post(
+            f"{base}/v1/messages",
+            json=body,
+            headers={"x-api-key": self._key(p), "anthropic-version": "2023-06-01"},
+        )
+        r.raise_for_status()
+        return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+
+    async def _mock(self, m, p, system, prompt, max_tokens):
+        from .mock import respond
+        await asyncio.sleep(0.05)
+        return respond(system, prompt)
+
+    # ------------------------------------------------------------------ images
+    async def image(self, provider: str, model: str, prompt: str) -> bytes:
+        """Generate a PNG. provider: 'openai' or 'gemini' (names in providers config)."""
+        if self.calls >= self.max_calls:
+            raise BudgetExceeded("LLM呼び出し上限に達しました")
+        self.calls += 1
+        p = self.provider_conf(provider)
+        if p["type"] == "openai":
+            base = p.get("base_url", "https://api.openai.com/v1").rstrip("/")
+            r = await self.http.post(
+                f"{base}/images/generations",
+                headers={"Authorization": f"Bearer {self._key(p)}"},
+                json={"model": model, "prompt": prompt, "size": "1024x1024", "background": "transparent", "n": 1},
+            )
+            r.raise_for_status()
+            return base64.b64decode(r.json()["data"][0]["b64_json"])
+        if p["type"] == "gemini":
+            base = p.get("base_url", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+            r = await self.http.post(
+                f"{base}/models/{model}:generateContent",
+                headers={"x-goog-api-key": self._key(p)},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
+                },
+            )
+            r.raise_for_status()
+            for part in r.json()["candidates"][0]["content"]["parts"]:
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline:
+                    return base64.b64decode(inline["data"])
+            raise LLMError("Gemini: 画像が返りませんでした")
+        raise ConfigError(f"画像生成未対応の provider: {provider}")
