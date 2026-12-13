@@ -88,20 +88,26 @@ class DiscordUI(UI):
                 fs = [discord.File(p) for p in files if p and Path(p).exists() and Path(p).stat().st_size < MAX_FILE][:10]
             try:
                 if hook:
-                    await hook.send(content=part, username=speaker[:80], thread=self.thread, files=fs, wait=True)
+                    sent = await hook.send(content=part, username=speaker[:80], thread=self.thread, files=fs, wait=True)
                 else:
-                    await self.thread.send(f"**{speaker}**\n{part}"[:2000], files=fs)
+                    sent = await self.thread.send(f"**{speaker}**\n{part}"[:2000], files=fs)
+                if getattr(sent, "jump_url", None):
+                    self.last_message_url = sent.jump_url
             except discord.HTTPException as e:
                 log.warning("send failed: %s", e)
 
-    async def choose(self, question, options):
+    async def choose(self, question, options, on_wait=None):
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        await self.thread.send(
+        sent = await self.thread.send(
             f"<@{self.owner_id}> 🙋 **承認が必要です**\n{question}\n"
             f"-# 要望・コメントがあれば、このスレッドに書き込んでからボタンを押してください。",
             view=ChoiceView(options, fut, self.owner_id),
         )
+        if getattr(sent, "jump_url", None):
+            self.last_message_url = sent.jump_url
+        if on_wait:
+            await on_wait(self.last_message_url)
         try:
             idx = await (asyncio.wait_for(fut, self.timeout) if self.timeout else fut)
         except asyncio.TimeoutError:
@@ -134,15 +140,17 @@ def build_bot(cfg: dict) -> commands.Bot:
         note: str = "",
     ):
         channel = interaction.channel
-        if isinstance(channel, discord.Thread):
-            channel = channel.parent
-        if not isinstance(channel, discord.TextChannel):
-            await interaction.response.send_message("テキストチャンネルで実行してください", ephemeral=True)
-            return
         extra = f"\n{note}" if note else ""
-        await interaction.response.send_message(f"🎮 {title} を開始します。スレッドで進行します。{extra}")
-        msg = await interaction.original_response()
-        thread = await msg.create_thread(name=title[:90], auto_archive_duration=10080)
+        if isinstance(channel, discord.Thread):
+            await interaction.response.send_message(f"🎮 {title} をこのスレッドで続行します。{extra}")
+            thread = channel
+        elif isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message(f"🎮 {title} を開始します。スレッドで進行します。{extra}")
+            msg = await interaction.original_response()
+            thread = await msg.create_thread(name=title[:90], auto_archive_duration=10080)
+        else:
+            await interaction.response.send_message("テキストチャンネルまたはスレッドで実行してください", ephemeral=True)
+            return
         ui = DiscordUI(thread, interaction.user.id, int(cfg.get("approval", {}).get("timeout_sec", 0)))
         studio = Studio(cfg, LLMClient(cfg), ui, project_dir, theme, project_type=project_type, import_mode=import_mode)
         proj = Project(studio, ui)

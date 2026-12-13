@@ -63,14 +63,24 @@ def _recent_git_log(root: Path, count: int = 12) -> str:
 
 def _read_doc_excerpts(root: Path, max_each: int = 2000) -> str:
     sections: list[str] = []
-    for name in ("README.md", "GDD.md"):
-        p = root / name
+    doc_paths: list[Path] = [
+        root / "README.md",
+        root / "GDD.md",
+        root / "docs" / "PROGRESS.md",
+        root / "docs" / "DECISIONS.md",
+    ]
+    rules_dir = root / ".agents" / "rules"
+    if rules_dir.is_dir():
+        doc_paths.extend(sorted(rules_dir.glob("*.md")))
+
+    for p in doc_paths:
         if p.is_file():
             body = p.read_text(encoding="utf-8", errors="replace").strip()
             if body:
                 if len(body) > max_each:
                     body = body[:max_each] + f"\n...(省略 {len(body) - max_each} 文字)"
-                sections.append(f"### {name}\n{body}")
+                rel = p.relative_to(root).as_posix()
+                sections.append(f"### {rel}\n{body}")
     return "\n\n".join(sections)
 
 

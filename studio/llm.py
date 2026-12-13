@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 from pathlib import Path
@@ -91,7 +92,7 @@ class LLMClient:
             try:
                 text = await fn(m, p, system, prompt, max_tokens)
                 if not text or not text.strip():
-                    raise LLMError("空の応答")
+                    raise ConfigError(f"{alias}: 空の応答が返りました（無駄な再課金を防ぐためリトライせず停止）")
                 return text
             except httpx.HTTPStatusError as e:
                 code = e.response.status_code
@@ -147,15 +148,46 @@ class LLMClient:
             "max_tokens": min(max_tokens, int(m.get("max_tokens", 32000))),
             "system": system,
             "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
             **m.get("extra", {}),
         }
-        r = await self.http.post(
-            f"{base}/v1/messages",
-            json=body,
-            headers={"x-api-key": self._key(p), "anthropic-version": "2023-06-01"},
-        )
-        r.raise_for_status()
-        return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+        headers = {
+            "x-api-key": self._key(p),
+            "anthropic-version": "2023-06-01",
+            "accept": "text/event-stream",
+        }
+        chunks: list[str] = []
+        stop_reason = None
+        seen_types: set[str] = set()
+        async with self.http.stream("POST", f"{base}/v1/messages", json=body, headers=headers) as r:
+            if r.status_code >= 400:
+                await r.aread()
+                r.raise_for_status()
+            async for line in r.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload or payload == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                etype = ev.get("type", "")
+                if etype:
+                    seen_types.add(etype)
+                if etype == "content_block_delta":
+                    delta = ev.get("delta") or {}
+                    if delta.get("type") == "text_delta":
+                        chunks.append(delta.get("text", ""))
+                elif etype == "message_delta":
+                    stop_reason = (ev.get("delta") or {}).get("stop_reason") or stop_reason
+                elif etype == "error":
+                    raise LLMError(f"Anthropic stream error: {ev.get('error')}")
+        text = "".join(chunks)
+        if not text.strip():
+            raise ConfigError(f"空の応答 (stop_reason={stop_reason}, events={sorted(seen_types)})")
+        return text
 
     async def _antigravity(self, m, p, system, prompt, max_tokens):
         try:

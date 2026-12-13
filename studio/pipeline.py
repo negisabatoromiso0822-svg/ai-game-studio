@@ -20,6 +20,7 @@ from . import prompts as P
 from .assets import synth_bgm, synth_sfx
 from .context_selector import build_project_overview, select_relevant_files
 from .llm import BudgetExceeded, LLMClient
+from .progress_sync import ProgressSync
 from .tester import run_tests
 from .ui import UI
 from .unity_runner import UnityReport, UnityRunner
@@ -45,6 +46,7 @@ class Studio:
         self.ws = Workspace(project_dir)
         self.state_path = self.ws.meta / "state.json"
         self.limits = cfg.get("limits", {})
+        self.progress_sync = ProgressSync(cfg)
         if self.state_path.exists():
             self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
         else:
@@ -77,6 +79,27 @@ class Studio:
     async def system(self, text: str, files=None):
         await self.ui.say("🤖 Studio", text, files)
 
+    async def _sync_progress(self, task_id: str, status: str, summary: str, source_url: str | None = None):
+        labels = [
+            self.state.get("title", ""),
+            self.state.get("theme", ""),
+            self.state.get("slug", ""),
+            self.ws.root.name,
+        ]
+        url = source_url if source_url is not None else getattr(self.ui, "last_message_url", "")
+        await self.progress_sync.record(
+            project_labels=labels,
+            task_id=task_id,
+            status=status,
+            summary=summary,
+            source_url=url,
+        )
+
+    async def _choose(self, task_id: str, summary: str, question: str, options: list[str]) -> tuple[int, str]:
+        async def _on_wait(url: str):
+            await self._sync_progress(task_id, "waiting_approval", summary, source_url=url)
+        return await self.ui.choose(question, options, on_wait=_on_wait)
+
     async def ask(self, role: str, prompt: str, alias: str | None = None, max_tokens: int = 16000) -> str:
         alias = alias or self.roster[role]
         common = P.COMMON_UNITY if self.is_unity else P.COMMON
@@ -106,7 +129,7 @@ class Studio:
         self.state["pending_feedback"] = []
 
     def gdd_excerpt(self) -> str:
-        return clip(self.state.get("gdd", ""), 8000)
+        return clip(self.state.get("gdd", ""), 14000)
 
     def record(self, role: str, alias: str, passed: bool, score: float | None = None):
         s = self.state["scores"].setdefault(f"{role}:{alias}", {"tasks": 0, "passed": 0, "score_sum": 0, "scored": 0})
@@ -158,6 +181,7 @@ class Studio:
         except BudgetExceeded as e:
             self.save()
             await self.system(f"💸 {e}。ここで停止します（/studio resume で再開可能。config の limits を調整してください）")
+            await self._sync_progress(f"PHASE-{self.state.get('phase', 'run')}", "error", "LLM呼び出し上限に達したため停止")
         except asyncio.CancelledError:
             self.save()
             raise
@@ -168,6 +192,7 @@ class Studio:
                 f"💥 エラーで停止しました: {e}\n```\n{clip(traceback.format_exc(), 1200)}\n```\n"
                 "/studio resume で途中から再開できます。"
             )
+            await self._sync_progress(f"PHASE-{self.state.get('phase', 'run')}", "error", f"実行エラーにより停止 ({type(e).__name__})")
 
     # ================================================================ import (existing project)
     async def phase_import(self):
@@ -201,7 +226,10 @@ class Studio:
             sprints = self._normalize_sprints(data.get("sprints", []))
             plan_txt = "\n\n".join(f"**Sprint {i + 1}: {s['goal']}**\n{self.fmt_tasks(s['tasks'])}" for i, s in enumerate(sprints))
             await self.say("planner", f"📘 Unity 開発計画\n\n{clip(plan_md, 1200)}\n\n{plan_txt}")
-            idx, comment = await self.ui.choose("この計画で開発を始めますか？", ["✅ 承認して開発開始", "✏️ 修正してほしい"])
+            idx, comment = await self._choose(
+                "APPROVE-IMPORT", "取り込み計画の承認待ち",
+                "この計画で開発を始めますか？", ["✅ 承認して開発開始", "✏️ 修正してほしい"],
+            )
             self.consume_feedback()
             if idx == 0:
                 if comment:
@@ -280,7 +308,7 @@ class Studio:
                 f"{pick.get('comment', '')}\n\n" + "\n\n".join(f"{i + 1}. " + self.fmt_concept(c) for i, c in enumerate(cands)),
             )
             options = [f"{i + 1}. {c.get('title', '?')}"[:80] for i, c in enumerate(cands)] + ["🔄 全部やり直し"]
-            idx, comment = await self.ui.choose("どの企画で進めますか？", options)
+            idx, comment = await self._choose("APPROVE-CONCEPT", "企画案の選択待ち", "どの企画で進めますか？", options)
             if idx >= len(cands):
                 extra = comment or "まったく別の方向性で"
                 continue
@@ -318,7 +346,10 @@ class Studio:
                 f"📘 {data.get('title', '')} GDD完成\n\n{clip(gdd_md, 1200)}\n\n{plan}",
                 files=[self.ws.root / "GDD.md"],
             )
-            idx, comment = await self.ui.choose("この設計で開発を始めますか？", ["✅ 承認して開発開始", "✏️ 修正してほしい"])
+            idx, comment = await self._choose(
+                "APPROVE-DESIGN", "GDD・開発計画の承認待ち",
+                "この設計で開発を始めますか？", ["✅ 承認して開発開始", "✏️ 修正してほしい"],
+            )
             self.consume_feedback()
             if idx == 0:
                 if comment:
@@ -421,6 +452,11 @@ class Studio:
             self.ws.discard()
             ok, score = False, None
         self.record(role, alias, ok, score)
+        await self._sync_progress(
+            t["id"],
+            "done" if ok else "error",
+            f"{'完了' if ok else '失敗'}: {t['title']}",
+        )
         return ok
 
     # ---------------------------------------------------------------- tasks
@@ -628,7 +664,9 @@ class Studio:
             if has_next
             else ["🏁 リリースする", "➕ もう1スプリント改善する"]
         )
-        idx, comment = await self.ui.choose(
+        idx, comment = await self._choose(
+            f"APPROVE-S{n + 1}",
+            f"Sprint {n + 1} 完了・次工程の判断待ち",
             f"Sprint {n + 1} 完了（{push}）。どうしますか？\n" + (f"次: {sprints[n + 1]['goal']}" if has_next else ""),
             options,
         )
@@ -683,3 +721,4 @@ class Studio:
             f"📦 保存先: {self.ws.root}\n🐙 {push}\n📈 LLM呼び出し: {self.llm.calls} 回 {self.llm.usage}\n"
             f"🏆 成績\n```\n{self.scoreboard()}\n```"
         )
+        await self._sync_progress("RELEASE", "done", f"{self.state['title']} 完了")

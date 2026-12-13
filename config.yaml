@@ -17,8 +17,8 @@ providers:
 models:
   gemini:      { provider: gemini,      model: gemini-4-hydrogen }
   antigravity: { provider: antigravity, model: gemini-4-hydrogen }
-  gpt:         { provider: codex,       model: gpt-5.4 }
-  claude:      { provider: anthropic,   model: claude-sonnet-5-5, max_tokens: 32000 }
+  gpt:         { provider: openai,      model: gpt-5.4 }
+  claude:      { provider: anthropic,   model: claude-sonnet-4-6, max_tokens: 16000 }
   # grok:  { provider: openrouter, model: x-ai/grok-4 }
   mock:   { provider: mock, model: mock }
 
@@ -80,3 +80,16 @@ unity:
   run_editmode_tests: true    # Assets/Tests/EditMode があれば自動実行
   branch_prefix: ai-studio    # 自動作成する作業ブランチのプレフィックス
   skip_unity_in_mock: true    # --mock 時は Unity.exe を起動せず高速ドライラン
+
+# --- 進捗サマリー同期（既定 OFF / 承認済み非公開リポジトリの progress.json 1ファイルのみ） ---
+progress_sync:
+  enabled: false              # 既定 OFF。.env の PROGRESS_SYNC_ENABLED=true でも有効化可
+  github_repo: ""             # 空なら .env の PROGRESS_GITHUB_REPO を参照（公開リポジトリ保護）
+  branch: main
+  file_path: progress.json    # 1ファイルのみ更新
+  token_env: PROGRESS_GITHUB_TOKEN
+  max_items: 50
+  project_match:              # このキーワードに一致するプロジェクトのみ同期
+    - "ロイヤルジュエル学園"
+    - "royaljewelacademy"
+    - "royal-jewel"
